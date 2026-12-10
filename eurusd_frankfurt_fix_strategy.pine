@@ -1,0 +1,115 @@
+//@version=6
+// Frankfurt Fix - EUR/USD Intraday Strategy for TradingView
+// Documentation & discussion: https://forex-scalping.com/
+//
+// Two possible trades around the 14:00 Frankfurt (13:00 London) pre-fixing window:
+//   Trade 1: Sell at 09:00 London time, close at 13:00 (14:00 Frankfurt).
+//   Trade 2: At 13:00 London, if EUR/USD fell at least 2 pips in the last 15 minutes: buy, close at 15:00.
+// Tuesday to Friday, 40-pip stop on both, nothing held overnight.
+//
+// How to use:
+//   1. Open EURUSD on a 5-minute chart (1, 3, and 15 minutes also work).
+//   2. Pine Editor -> paste this -> Add to chart.
+//   3. TradingView loads limited history on intraday charts. For multi-year tests, use Deep Backtesting.
+//
+// Included costs (for 5-digit spot EURUSD): 0.6 pip round-turn commission + 0.3 pip slippage per fill (~1.2 pips/trade).
+// London & Frankfurt DST transitions are handled automatically via "Europe/London".
+
+strategy("Frankfurt Fix - EURUSD", shorttitle = "Frankfurt Fix", overlay = true,
+     pyramiding = 0, initial_capital = 10000, currency = currency.USD,
+     commission_type = strategy.commission.cash_per_contract, commission_value = 0.00003,
+     slippage = 3, margin_long = 3.34, margin_short = 3.34)
+
+// ---------- Settings ----------
+const string LONDON   = "Europe/London"
+const float  PIP_SIZE = 0.0001
+
+string G1 = "Trade 1: sell before the fixing"
+bool useSell    = input.bool(true, "Use trade 1", group = G1)
+int  sellHour   = input.int(9, "Sell at (London time)", minval = 0, maxval = 23, group = G1, inline = "sell")
+int  sellMinute = input.int(0, ":", minval = 0, maxval = 59, group = G1, inline = "sell")
+
+string G2 = "Fixing: trade 1 closes, trade 2 may open"
+int  fixHour   = input.int(13, "Fixing (London time)", minval = 0, maxval = 23, group = G2, inline = "fix")
+int  fixMinute = input.int(0, ":", minval = 0, maxval = 59, group = G2, inline = "fix")
+
+string G3 = "Trade 2: buy the rebound"
+bool  useBuy    = input.bool(true, "Use trade 2", group = G3)
+float minDrop   = input.float(2.0, "Only after a 15-minute drop of (pips)", minval = 0, step = 0.5, group = G3)
+int   endHour   = input.int(15, "Close at (London time)", minval = 0, maxval = 23, group = G3, inline = "end")
+int   endMinute = input.int(0, ":", minval = 0, maxval = 59, group = G3, inline = "end")
+
+string G4 = "Days and risk"
+bool  tradeMon    = input.bool(false, "Mon", group = G4, inline = "days")
+bool  tradeTue    = input.bool(true,  "Tue", group = G4, inline = "days")
+bool  tradeWed    = input.bool(true,  "Wed", group = G4, inline = "days")
+bool  tradeThu    = input.bool(true,  "Thu", group = G4, inline = "days")
+bool  tradeFri    = input.bool(true,  "Fri", group = G4, inline = "days")
+float stopPips    = input.float(40.0, "Stop loss (pips)", minval = 5, step = 5, group = G4)
+float riskPercent = input.float(1.0, "Risk per trade (% of equity)", minval = 0.1, maxval = 5, step = 0.1, group = G4)
+
+string G5 = "Back-test"
+string testWindow = input.string("All loaded history", "Test the last", options = ["3 years", "6 years", "10 years", "All loaded history"], group = G5)
+
+// ---------- Validation ----------
+int chartSeconds = timeframe.in_seconds()
+int sellTime     = sellHour * 60 + sellMinute
+int fixTime      = fixHour * 60 + fixMinute
+int endTime      = endHour * 60 + endMinute
+
+if barstate.isfirst
+    if chartSeconds < 60 or chartSeconds > 900 or 900 % chartSeconds != 0
+        runtime.error("Please use a 1, 3, 5, or 15-minute chart.")
+    if sellTime >= fixTime or fixTime >= endTime
+        runtime.error("Please ensure Sell time < Fixing time < Close time (London time).")
+
+// ---------- Clock ----------
+// time_close is when the bar ends, so a signal here fills at the open of the next bar.
+int now = hour(time_close, LONDON) * 60 + minute(time_close, LONDON)
+
+bool dayAllowed = switch dayofweek(time_close, LONDON)
+    dayofweek.monday    => tradeMon
+    dayofweek.tuesday   => tradeTue
+    dayofweek.wednesday => tradeWed
+    dayofweek.thursday  => tradeThu
+    dayofweek.friday    => tradeFri
+    => false
+
+int testYears = switch testWindow
+    "3 years"  => 3
+    "6 years"  => 6
+    "10 years" => 10
+    => 0
+int  testStart = testYears == 0 ? 0 : timestamp(year(timenow) - testYears, month(timenow), math.min(dayofmonth(timenow), 28), 0, 0)
+bool canOpen   = time >= testStart and dayAllowed
+
+// ---------- Signals ----------
+int   barsBack  = math.max(1, math.round(900 / chartSeconds))        // bars in 15 minutes
+float drop      = (close[barsBack] - close) / PIP_SIZE               // 15-minute price drop in pips
+int   stopTicks = math.max(1, math.round(stopPips * PIP_SIZE / syminfo.mintick))
+
+bool sellNow = useSell and canOpen and now == sellTime
+bool buyNow  = useBuy and canOpen and now == fixTime and drop >= minDrop - 0.000001
+
+// ---------- Orders ----------
+float rawUnits = strategy.equity * riskPercent / 100.0 / (stopPips * PIP_SIZE * syminfo.pointvalue)
+float units    = math.floor(rawUnits / 1000.0) * 1000.0              // whole micro lots
+
+if sellNow and strategy.position_size == 0 and units > 0
+    strategy.entry("Sell", strategy.short, qty = units)
+    strategy.exit("Sell stop", from_entry = "Sell", loss = stopTicks)
+
+if buyNow and units > 0
+    strategy.entry("Buy", strategy.long, qty = units)                // also reverses/closes trade 1
+    strategy.exit("Buy stop", from_entry = "Buy", loss = stopTicks)
+else if strategy.position_size < 0 and (now >= fixTime or now < sellTime)
+    strategy.close("Sell", comment = "Fixing")
+
+if strategy.position_size > 0 and (now >= endTime or now < fixTime)
+    strategy.close("Buy", comment = "Time up")
+
+// ---------- Chart ----------
+float size = strategy.position_size
+plot(size != 0 ? strategy.position_avg_price : na, "Entry", color.gray, 1, plot.style_linebr)
+plot(size < 0 ? strategy.position_avg_price + stopPips * PIP_SIZE : size > 0 ? strategy.position_avg_price - stopPips * PIP_SIZE : na, "Stop loss", color.red, 1, plot.style_linebr)
+bgcolor(size < 0 ? color.new(color.red, 92) : size > 0 ? color.new(color.green, 92) : na, title = "In trade")
